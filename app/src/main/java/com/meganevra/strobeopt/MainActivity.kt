@@ -139,7 +139,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "StrobeOpt v1.0.1 • ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})"
+            text = "StrobeOpt v1.0.2 • ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})"
             setTextColor(Color.parseColor("#38bdf8"))
             textSize = 14f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
@@ -322,7 +322,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         chkRecordMp4 = CheckBox(this).apply {
-            text = "Record MP4 (uses 30 FPS std)"
+            text = "Save MP4 to Movies"
             isChecked = false
             setTextColor(Color.parseColor("#fbbf24"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)

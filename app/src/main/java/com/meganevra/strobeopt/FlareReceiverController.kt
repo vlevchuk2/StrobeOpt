@@ -11,9 +11,12 @@ import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
-import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.Image
 import android.media.ImageReader
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Environment
@@ -30,6 +33,8 @@ import android.view.TextureView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -93,9 +98,14 @@ class FlareReceiverController(
     private var mediaRecorder: MediaRecorder? = null
     private var recorderPfd: ParcelFileDescriptor? = null
     private var currentMp4Label: String? = null
+    private var hsCacheFile: File? = null
+    private var saveHsToMovies = false
+    private var hsRecStartUptimeMs = 0L
 
     @Volatile
     private var isRunning = false
+    @Volatile
+    private var isAnalyzing = false
     private var capInfo: CameraCapInfo? = null
     private var activeModeLabel = "Idle"
     private var activeTargetRange: Range<Int> = Range(30, 30)
@@ -126,6 +136,28 @@ class FlareReceiverController(
     private val secondBuckets = ArrayList<SecondBucket>()
     private val dataLock = Any()
 
+    private val hsTickerRunnable = object : Runnable {
+        override fun run() {
+            if (!isRunning || hsCacheFile == null) return
+            val elapsedSec = (SystemClock.uptimeMillis() - hsRecStartUptimeMs) / 1000.0
+            onStatus(
+                ReceiverStatus(
+                    running = true,
+                    modeLabel = "$activeModeLabel (${String.format("%.1fs", elapsedSec)} — STOP to analyze)",
+                    captureFps = activeTargetRange.upper.toDouble(),
+                    measuredHz = 0.0,
+                    dutyPct = 0.0,
+                    jitterMs = 0.0,
+                    flashCount = 0,
+                    frameCount = (elapsedSec * activeTargetRange.upper).toLong(),
+                    isFlashOn = false,
+                    mp4Path = currentMp4Label
+                )
+            )
+            camHandler?.postDelayed(this, 250L)
+        }
+    }
+
     fun queryCapabilities(): CameraCapInfo {
         capInfo?.let { return it }
         val camId = cameraManager.cameraIdList.firstOrNull { id ->
@@ -145,7 +177,6 @@ class FlareReceiverController(
             bestHsRange = hsRanges.maxByOrNull { it.upper * 1000 + it.lower }
             if (bestHsRange != null) {
                 val sizes = map.getHighSpeedVideoSizesFor(bestHsRange) ?: emptyArray()
-                // Prefer smaller high-speed resolution (640x480 or 1280x720) to avoid bandwidth drops
                 bestHsSize = sizes.minByOrNull { abs(it.width * it.height - 640 * 480) }
             }
         }
@@ -169,9 +200,11 @@ class FlareReceiverController(
 
     @SuppressLint("MissingPermission")
     fun start(textureView: TextureView, recordMp4: Boolean, preferHighSpeed: Boolean) {
+        if (isAnalyzing) return
         stop()
         val info = queryCapabilities()
         resetMetrics()
+        saveHsToMovies = recordMp4
 
         val thread = HandlerThread("StrobeReceiverCam", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
         camThread = thread
@@ -200,7 +233,7 @@ class FlareReceiverController(
                     stop()
                 }
             }, handler)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             stop()
         }
     }
@@ -216,7 +249,7 @@ class FlareReceiverController(
         isFallback: Boolean = false
     ) {
         val tryHighSpeed = preferHighSpeed && info.supportsHighSpeed &&
-            (info.bestHighSpeedRange?.upper ?: 0) >= 60 && !recordMp4
+            (info.bestHighSpeedRange?.upper ?: 0) >= 60
 
         val useSize = if (tryHighSpeed && info.bestHighSpeedSize != null) {
             info.bestHighSpeedSize
@@ -233,35 +266,42 @@ class FlareReceiverController(
         st?.setDefaultBufferSize(useSize.width, useSize.height)
         val previewSurface = if (!tryHighSpeed || hsAllowPreview) st?.let { Surface(it) } else null
 
-        imageReader?.close()
-        val reader = ImageReader.newInstance(
-            useSize.width,
-            useSize.height,
-            ImageFormat.YUV_420_888,
-            if (tryHighSpeed) 12 else 6
-        )
-        reader.setOnImageAvailableListener({ r ->
-            val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-            try {
-                if (isRunning) processYuvImage(img)
-            } finally {
-                img.close()
-            }
-        }, handler)
-        imageReader = reader
-
         val surfaces = ArrayList<Surface>()
         if (previewSurface != null) surfaces.add(previewSurface)
-        surfaces.add(reader.surface)
 
-        if (recordMp4 && !tryHighSpeed) {
-            val recSurface = prepareMediaRecorder(useSize)
-            if (recSurface != null) surfaces.add(recSurface)
+        hsCacheFile = null
+        imageReader?.close()
+        imageReader = null
+
+        if (tryHighSpeed) {
+            val recSurface = prepareHighSpeedRecorder(useSize, activeTargetRange.upper)
+            if (recSurface == null) {
+                configureSession(device, info, textureView, recordMp4, false, handler, hsAllowPreview = true, isFallback = true)
+                return
+            }
+            surfaces.add(recSurface)
+        } else {
+            val reader = ImageReader.newInstance(useSize.width, useSize.height, ImageFormat.YUV_420_888, 6)
+            reader.setOnImageAvailableListener({ r ->
+                val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                try {
+                    if (isRunning) processYuvImage(img, null, emitStatus = true)
+                } finally {
+                    img.close()
+                }
+            }, handler)
+            imageReader = reader
+            surfaces.add(reader.surface)
+
+            if (recordMp4) {
+                val recSurface = prepareStandardMediaRecorder(useSize)
+                if (recSurface != null) surfaces.add(recSurface)
+            }
         }
 
         val modeTag = when {
-            tryHighSpeed && hsAllowPreview -> " [HS]"
-            tryHighSpeed -> " [HS-NOPREV]"
+            tryHighSpeed && hsAllowPreview -> " [HS-REC]"
+            tryHighSpeed -> " [HS-REC-NOPREV]"
             isFallback -> " [STD-FALLBACK]"
             else -> " [STD]"
         }
@@ -294,10 +334,17 @@ class FlareReceiverController(
                     } else {
                         session.setRepeatingRequest(req, null, handler)
                     }
-                    if (recordMp4 && !tryHighSpeed) {
+                    if (tryHighSpeed || recordMp4) {
                         mediaRecorder?.start()
+                        if (tryHighSpeed) {
+                            hsRecStartUptimeMs = SystemClock.uptimeMillis()
+                            handler.post(hsTickerRunnable)
+                        }
                     }
                 } catch (_: Exception) {
+                    releaseRecorder()
+                    hsCacheFile?.delete()
+                    hsCacheFile = null
                     if (tryHighSpeed) {
                         if (hsAllowPreview) {
                             configureSession(device, info, textureView, recordMp4, true, handler, hsAllowPreview = false, isFallback = false)
@@ -311,6 +358,9 @@ class FlareReceiverController(
             }
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
+                releaseRecorder()
+                hsCacheFile?.delete()
+                hsCacheFile = null
                 if (tryHighSpeed) {
                     if (hsAllowPreview) {
                         configureSession(device, info, textureView, recordMp4, true, handler, hsAllowPreview = false, isFallback = false)
@@ -318,7 +368,6 @@ class FlareReceiverController(
                         configureSession(device, info, textureView, recordMp4, false, handler, hsAllowPreview = true, isFallback = true)
                     }
                 } else if (recordMp4) {
-                    releaseRecorder()
                     configureSession(device, info, textureView, false, false, handler, hsAllowPreview = true, isFallback = true)
                 } else {
                     stop()
@@ -334,6 +383,9 @@ class FlareReceiverController(
                 device.createCaptureSession(surfaces, sessionCallback, handler)
             }
         } catch (_: Exception) {
+            releaseRecorder()
+            hsCacheFile?.delete()
+            hsCacheFile = null
             if (tryHighSpeed) {
                 if (hsAllowPreview) {
                     configureSession(device, info, textureView, recordMp4, true, handler, hsAllowPreview = false, isFallback = false)
@@ -346,7 +398,31 @@ class FlareReceiverController(
         }
     }
 
-    private fun prepareMediaRecorder(size: Size): Surface? {
+    private fun prepareHighSpeedRecorder(size: Size, fps: Int): Surface? {
+        return try {
+            val dir = File(context.cacheDir, "hs_captures").apply { mkdirs() }
+            val outFile = File(dir, "strobe_hs_${System.currentTimeMillis()}.mp4")
+            val mr = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
+            mr.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            mr.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            mr.setVideoEncodingBitRate(12_000_000)
+            mr.setVideoFrameRate(fps.coerceAtLeast(60))
+            mr.setVideoSize(size.width, size.height)
+            mr.setOutputFile(outFile.absolutePath)
+            mr.prepare()
+            mediaRecorder = mr
+            hsCacheFile = outFile
+            currentMp4Label = null
+            mr.surface
+        } catch (_: Exception) {
+            releaseRecorder()
+            hsCacheFile = null
+            null
+        }
+    }
+
+    private fun prepareStandardMediaRecorder(size: Size): Surface? {
         return try {
             val fileName = "strobe_video_${System.currentTimeMillis()}.mp4"
             val mr = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
@@ -427,7 +503,7 @@ class FlareReceiverController(
         }
     }
 
-    private fun processYuvImage(image: Image) {
+    private fun processYuvImage(image: Image, overrideTsNs: Long?, emitStatus: Boolean) {
         val yPlane = image.planes[0]
         val buf = yPlane.buffer
         val w = image.width
@@ -463,7 +539,7 @@ class FlareReceiverController(
         if (count == 0) return
 
         val meanLuma = sum.toDouble() / count.toDouble()
-        val tsNs = if (image.timestamp > 0L) image.timestamp else SystemClock.elapsedRealtimeNanos()
+        val tsNs = overrideTsNs ?: if (image.timestamp > 0L) image.timestamp else SystemClock.elapsedRealtimeNanos()
         if (startSensorNs == 0L) {
             startSensorNs = tsNs
             bucketStartNs = tsNs
@@ -531,40 +607,13 @@ class FlareReceiverController(
         // Flush 1-second bucket
         val bucketElapsedNs = tsNs - bucketStartNs
         if (bucketElapsedNs >= 1_000_000_000L) {
-            val fps = bucketFrames * 1_000_000_000.0 / bucketElapsedNs.toDouble()
-            val avgP = if (bucketPeriods.isNotEmpty()) bucketPeriods.average() else 0.0
-            val hz = if (avgP > 0.0) 1000.0 / avgP else 0.0
-            val jit = if (bucketPeriods.size >= 2) {
-                var s2 = 0.0
-                for (p in bucketPeriods) s2 += (p - avgP) * (p - avgP)
-                sqrt(s2 / bucketPeriods.size)
-            } else 0.0
-            val avgDuty = if (bucketDuties.isNotEmpty()) bucketDuties.average() else 0.0
-
-            synchronized(dataLock) {
-                secondBuckets.add(
-                    SecondBucket(
-                        secIndex = bucketSecIdx++,
-                        frames = bucketFrames,
-                        fps = fps,
-                        flashes = bucketFlashes,
-                        measuredHz = hz,
-                        avgPeriodMs = avgP,
-                        jitterMs = jit,
-                        avgDutyPct = avgDuty
-                    )
-                )
-            }
+            flushBucket(bucketElapsedNs)
             bucketStartNs = tsNs
-            bucketFrames = 0
-            bucketFlashes = 0
-            bucketPeriods.clear()
-            bucketDuties.clear()
         }
 
         onLumaSample(meanLuma.toFloat(), ((onThresh + offThresh) * 0.5).toFloat(), flareStateOn)
 
-        if (frameCount % 3L == 0L) {
+        if (emitStatus && frameCount % 3L == 0L) {
             val curHz = if (lastPeriodMs > 0.0) 1000.0 / lastPeriodMs else 0.0
             val lastJit = synchronized(dataLock) { secondBuckets.lastOrNull()?.jitterMs ?: 0.0 }
             onStatus(
@@ -584,8 +633,204 @@ class FlareReceiverController(
         }
     }
 
+    private fun flushBucket(bucketElapsedNs: Long) {
+        if (bucketFrames <= 0 || bucketElapsedNs <= 0L) return
+        val fps = bucketFrames * 1_000_000_000.0 / bucketElapsedNs.toDouble()
+        val avgP = if (bucketPeriods.isNotEmpty()) bucketPeriods.average() else 0.0
+        val hz = if (avgP > 0.0) 1000.0 / avgP else 0.0
+        val jit = if (bucketPeriods.size >= 2) {
+            var s2 = 0.0
+            for (p in bucketPeriods) s2 += (p - avgP) * (p - avgP)
+            sqrt(s2 / bucketPeriods.size)
+        } else 0.0
+        val avgDuty = if (bucketDuties.isNotEmpty()) bucketDuties.average() else 0.0
+
+        synchronized(dataLock) {
+            secondBuckets.add(
+                SecondBucket(
+                    secIndex = bucketSecIdx++,
+                    frames = bucketFrames,
+                    fps = fps,
+                    flashes = bucketFlashes,
+                    measuredHz = hz,
+                    avgPeriodMs = avgP,
+                    jitterMs = jit,
+                    avgDutyPct = avgDuty
+                )
+            )
+        }
+        bucketFrames = 0
+        bucketFlashes = 0
+        bucketPeriods.clear()
+        bucketDuties.clear()
+    }
+
+    private fun analyzeHighSpeedMp4(mp4File: File, saveToMovies: Boolean) {
+        isAnalyzing = true
+        val baseMode = activeModeLabel.replace(" [HS-REC-NOPREV]", "").replace(" [HS-REC]", "")
+        activeModeLabel = "$baseMode [HS-ANALYZING]"
+        onStatus(
+            ReceiverStatus(
+                running = false,
+                modeLabel = activeModeLabel,
+                captureFps = 0.0,
+                measuredHz = 0.0,
+                dutyPct = 0.0,
+                jitterMs = 0.0,
+                flashCount = 0,
+                frameCount = 0,
+                isFlashOn = false,
+                mp4Path = currentMp4Label
+            )
+        )
+
+        var extractor: MediaExtractor? = null
+        var codec: MediaCodec? = null
+        try {
+            extractor = MediaExtractor().apply { setDataSource(mp4File.absolutePath) }
+            var videoTrack = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime.startsWith("video/")) {
+                    videoTrack = i
+                    format = fmt
+                    break
+                }
+            }
+            if (videoTrack >= 0 && format != null) {
+                extractor.selectTrack(videoTrack)
+                val mime = format.getString(MediaFormat.KEY_MIME)!!
+                format.setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+                )
+                codec = MediaCodec.createDecoderByType(mime).apply {
+                    configure(format, null, null, 0)
+                    start()
+                }
+                val bufInfo = MediaCodec.BufferInfo()
+                var inputDone = false
+                var outputDone = false
+                while (!outputDone) {
+                    if (!inputDone) {
+                        val inIdx = codec.dequeueInputBuffer(10_000)
+                        if (inIdx >= 0) {
+                            val inBuf = codec.getInputBuffer(inIdx)!!
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                    val outIdx = codec.dequeueOutputBuffer(bufInfo, 10_000)
+                    if (outIdx >= 0) {
+                        if ((bufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                        if (bufInfo.size > 0) {
+                            val img = codec.getOutputImage(outIdx)
+                            if (img != null) {
+                                try {
+                                    processYuvImage(img, bufInfo.presentationTimeUs * 1000L, emitStatus = false)
+                                } finally {
+                                    img.close()
+                                }
+                                if (frameCount % 30L == 0L) {
+                                    val curHz = if (lastPeriodMs > 0.0) 1000.0 / lastPeriodMs else 0.0
+                                    val avgFps = synchronized(dataLock) {
+                                        if (secondBuckets.isNotEmpty()) secondBuckets.map { it.fps }.average() else activeTargetRange.upper.toDouble()
+                                    }
+                                    onStatus(
+                                        ReceiverStatus(
+                                            running = false,
+                                            modeLabel = "$baseMode [HS-ANALYZING: $frameCount f]",
+                                            captureFps = avgFps,
+                                            measuredHz = curHz,
+                                            dutyPct = lastDutyPct,
+                                            jitterMs = synchronized(dataLock) { secondBuckets.lastOrNull()?.jitterMs ?: 0.0 },
+                                            flashCount = flashCount,
+                                            frameCount = frameCount,
+                                            isFlashOn = flareStateOn,
+                                            mp4Path = currentMp4Label
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                    }
+                }
+                if (bucketFrames > 0 && lastFrameNs > bucketStartNs) {
+                    flushBucket(lastFrameNs - bucketStartNs)
+                }
+            }
+
+            if (saveToMovies && mp4File.exists()) {
+                currentMp4Label = copyMp4ToMovies(mp4File)
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { codec?.stop(); codec?.release() } catch (_: Exception) {}
+            try { extractor?.release() } catch (_: Exception) {}
+            mp4File.delete()
+            activeModeLabel = "$baseMode [HS-ANALYZED]"
+            isAnalyzing = false
+            val avgFps = synchronized(dataLock) {
+                if (secondBuckets.isNotEmpty()) secondBuckets.map { it.fps }.average() else 0.0
+            }
+            onStatus(
+                ReceiverStatus(
+                    running = false,
+                    modeLabel = activeModeLabel,
+                    captureFps = avgFps,
+                    measuredHz = if (lastPeriodMs > 0.0) 1000.0 / lastPeriodMs else 0.0,
+                    dutyPct = lastDutyPct,
+                    jitterMs = synchronized(dataLock) { secondBuckets.lastOrNull()?.jitterMs ?: 0.0 },
+                    flashCount = flashCount,
+                    frameCount = frameCount,
+                    isFlashOn = false,
+                    mp4Path = currentMp4Label
+                )
+            )
+        }
+    }
+
+    private fun copyMp4ToMovies(src: File): String? {
+        return try {
+            val fileName = "strobe_hs_${System.currentTimeMillis()}.mp4"
+            if (Build.VERSION.SDK_INT >= 29) {
+                val cv = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/StrobeOpt")
+                }
+                val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv) ?: return null
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(src).use { inp -> inp.copyTo(out) }
+                }
+                "Movies/StrobeOpt/$fileName"
+            } else {
+                val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                val dst = File(dir, fileName)
+                src.copyTo(dst, overwrite = true)
+                dst.absolutePath
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun stop() {
+        val pendingHs = hsCacheFile
+        hsCacheFile = null
         isRunning = false
+        camHandler?.removeCallbacks(hsTickerRunnable)
         try {
             captureSession?.stopRepeating()
         } catch (_: Exception) {}
@@ -605,6 +850,15 @@ class FlareReceiverController(
         camThread?.quitSafely()
         camThread = null
         camHandler = null
+
+        if (pendingHs != null && pendingHs.exists() && pendingHs.length() > 0L) {
+            val saveCopy = saveHsToMovies
+            thread(name = "HsMp4Analyzer") {
+                analyzeHighSpeedMp4(pendingHs, saveCopy)
+            }
+            return
+        }
+
         onStatus(
             ReceiverStatus(
                 running = false,
