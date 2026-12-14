@@ -33,5 +33,5 @@ jobs:
         run: gradle assembleDebug --no-daemon --stacktrace
       - uses: actions/upload-artifact@v4
         with:
-          name: strobeopt-v1.0.0-debug-apk
+          name: strobeopt-v1.0.1-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk

@@ -270,9 +270,9 @@ class StrobeEmitterController(
             val periodMs = 1000.0 / currentTargetHz
             val nextIsOn = !stateOn
             val phaseMs = if (nextIsOn) {
-                (periodMs * (dutyPct / 100.0)).roundToLong().coerceAtLeast(10L)
+                (periodMs * (dutyPct / 100.0)).roundToLong().coerceAtLeast(2L)
             } else {
-                (periodMs * ((100 - dutyPct) / 100.0)).roundToLong().coerceAtLeast(10L)
+                (periodMs * ((100 - dutyPct) / 100.0)).roundToLong().coerceAtLeast(2L)
             }
 
             val jitterMs = abs(nowMs - nextTickUptimeMs).toDouble()

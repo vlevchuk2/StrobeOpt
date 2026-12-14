@@ -211,14 +211,35 @@ class FlareReceiverController(
         textureView: TextureView,
         recordMp4: Boolean,
         preferHighSpeed: Boolean,
-        handler: Handler
+        handler: Handler,
+        hsAllowPreview: Boolean = true,
+        isFallback: Boolean = false
     ) {
-        val st: SurfaceTexture? = textureView.surfaceTexture
-        val useSize = info.analysisSize
-        st?.setDefaultBufferSize(useSize.width, useSize.height)
-        val previewSurface = st?.let { Surface(it) }
+        val tryHighSpeed = preferHighSpeed && info.supportsHighSpeed &&
+            (info.bestHighSpeedRange?.upper ?: 0) >= 60 && !recordMp4
 
-        val reader = ImageReader.newInstance(useSize.width, useSize.height, ImageFormat.YUV_420_888, 6)
+        val useSize = if (tryHighSpeed && info.bestHighSpeedSize != null) {
+            info.bestHighSpeedSize
+        } else {
+            info.analysisSize
+        }
+        activeTargetRange = if (tryHighSpeed && info.bestHighSpeedRange != null) {
+            info.bestHighSpeedRange
+        } else {
+            info.bestStandardRange
+        }
+
+        val st: SurfaceTexture? = textureView.surfaceTexture
+        st?.setDefaultBufferSize(useSize.width, useSize.height)
+        val previewSurface = if (!tryHighSpeed || hsAllowPreview) st?.let { Surface(it) } else null
+
+        imageReader?.close()
+        val reader = ImageReader.newInstance(
+            useSize.width,
+            useSize.height,
+            ImageFormat.YUV_420_888,
+            if (tryHighSpeed) 12 else 6
+        )
         reader.setOnImageAvailableListener({ r ->
             val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
@@ -233,66 +254,95 @@ class FlareReceiverController(
         if (previewSurface != null) surfaces.add(previewSurface)
         surfaces.add(reader.surface)
 
-        if (recordMp4) {
+        if (recordMp4 && !tryHighSpeed) {
             val recSurface = prepareMediaRecorder(useSize)
             if (recSurface != null) surfaces.add(recSurface)
         }
 
-        val tryHighSpeed = preferHighSpeed && info.supportsHighSpeed &&
-            (info.bestHighSpeedRange?.upper ?: 0) >= 60 && !recordMp4
-
-        // Standard max-FPS CaptureSession works reliably across A7 & A33 with ImageReader + optional MediaRecorder
-        activeTargetRange = if (tryHighSpeed && info.bestHighSpeedRange != null) {
-            info.bestHighSpeedRange
-        } else {
-            info.bestStandardRange
+        val modeTag = when {
+            tryHighSpeed && hsAllowPreview -> " [HS]"
+            tryHighSpeed -> " [HS-NOPREV]"
+            isFallback -> " [STD-FALLBACK]"
+            else -> " [STD]"
         }
-        activeModeLabel = "${useSize.width}x${useSize.height} @ ${activeTargetRange.lower}-${activeTargetRange.upper} FPS" +
-            if (recordMp4 && currentMp4Label != null) " + MP4" else ""
+        activeModeLabel = "${useSize.width}x${useSize.height} @ ${activeTargetRange.lower}-${activeTargetRange.upper} FPS$modeTag" +
+            if (recordMp4 && !tryHighSpeed && currentMp4Label != null) " + MP4" else ""
 
-        try {
-            @Suppress("DEPRECATION")
-            device.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(session: CameraCaptureSession) {
-                    if (!isRunning) {
-                        session.close()
-                        return
-                    }
-                    captureSession = session
-                    try {
-                        val req = device.createCaptureRequest(
-                            if (recordMp4) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
-                        ).apply {
-                            surfaces.forEach { addTarget(it) }
-                            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, activeTargetRange)
-                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                        }.build()
-
-                        if (session is CameraConstrainedHighSpeedCaptureSession) {
-                            val list = session.createHighSpeedRequestList(req)
-                            session.setRepeatingBurst(list, null, handler)
-                        } else {
-                            session.setRepeatingRequest(req, null, handler)
-                        }
-                        mediaRecorder?.start()
-                    } catch (_: Exception) {
-                        stop()
-                    }
+        val sessionCallback = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                if (!isRunning) {
+                    session.close()
+                    return
                 }
+                captureSession = session
+                try {
+                    val template = if (tryHighSpeed || recordMp4) {
+                        CameraDevice.TEMPLATE_RECORD
+                    } else {
+                        CameraDevice.TEMPLATE_PREVIEW
+                    }
+                    val req = device.createCaptureRequest(template).apply {
+                        surfaces.forEach { addTarget(it) }
+                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, activeTargetRange)
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                    }.build()
 
-                override fun onConfigureFailed(session: CameraCaptureSession) {
-                    // Fallback without MediaRecorder if simultaneous ImageReader + MediaRecorder failed
-                    if (recordMp4) {
-                        releaseRecorder()
-                        configureSession(device, info, textureView, false, false, handler)
+                    if (session is CameraConstrainedHighSpeedCaptureSession) {
+                        val list = session.createHighSpeedRequestList(req)
+                        session.setRepeatingBurst(list, null, handler)
+                    } else {
+                        session.setRepeatingRequest(req, null, handler)
+                    }
+                    if (recordMp4 && !tryHighSpeed) {
+                        mediaRecorder?.start()
+                    }
+                } catch (_: Exception) {
+                    if (tryHighSpeed) {
+                        if (hsAllowPreview) {
+                            configureSession(device, info, textureView, recordMp4, true, handler, hsAllowPreview = false, isFallback = false)
+                        } else {
+                            configureSession(device, info, textureView, recordMp4, false, handler, hsAllowPreview = true, isFallback = true)
+                        }
                     } else {
                         stop()
                     }
                 }
-            }, handler)
+            }
+
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                if (tryHighSpeed) {
+                    if (hsAllowPreview) {
+                        configureSession(device, info, textureView, recordMp4, true, handler, hsAllowPreview = false, isFallback = false)
+                    } else {
+                        configureSession(device, info, textureView, recordMp4, false, handler, hsAllowPreview = true, isFallback = true)
+                    }
+                } else if (recordMp4) {
+                    releaseRecorder()
+                    configureSession(device, info, textureView, false, false, handler, hsAllowPreview = true, isFallback = true)
+                } else {
+                    stop()
+                }
+            }
+        }
+
+        try {
+            @Suppress("DEPRECATION")
+            if (tryHighSpeed) {
+                device.createConstrainedHighSpeedCaptureSession(surfaces, sessionCallback, handler)
+            } else {
+                device.createCaptureSession(surfaces, sessionCallback, handler)
+            }
         } catch (_: Exception) {
-            stop()
+            if (tryHighSpeed) {
+                if (hsAllowPreview) {
+                    configureSession(device, info, textureView, recordMp4, true, handler, hsAllowPreview = false, isFallback = false)
+                } else {
+                    configureSession(device, info, textureView, recordMp4, false, handler, hsAllowPreview = true, isFallback = true)
+                }
+            } else {
+                stop()
+            }
         }
     }
 
